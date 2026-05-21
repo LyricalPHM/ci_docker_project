@@ -5,7 +5,7 @@ app = Flask(__name__)
 
 @app.route("/")
 def home():
-    return "Hello, Docker CI/CD!"
+    return "Hello, Docker CI with Kubernetes!"
 
 
 @app.route("/health")
