@@ -1,0 +1,123 @@
+name: CI Docker Pipeline
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+env:
+  PROJECT_NAME: ci_docker_project
+  IMAGE_NAME: docker.io/${{ secrets.DOCKER_USERNAME }}/ci_docker_project
+
+jobs:
+  test:
+    name: Test on Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.10", "3.11", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run unit tests
+        run: |
+          pytest -v
+
+  build-and-push:
+    name: Build and push Docker image
+    needs: test
+    runs-on: ubuntu-latest
+
+    if: github.event_name == 'push'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGE_NAME }}:latest
+            ${{ env.IMAGE_NAME }}:${{ github.sha }}
+
+  deploy-kubernetes:
+    name: Deploy to Kubernetes
+    needs: build-and-push
+    runs-on: ubuntu-latest
+
+    if: github.event_name == 'push'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.SERVER_SSH_KEY }}" > ~/.ssh/vps_key
+          chmod 600 ~/.ssh/vps_key
+          ssh-keyscan -p 22 -H "${{ secrets.SERVER_HOST }}" >> ~/.ssh/known_hosts
+
+      - name: Pack Kubernetes files
+        run: |
+          tar -czf /tmp/ci_k8s.tar.gz k8s
+
+      - name: Copy Kubernetes files to VPS
+        run: |
+          scp -i ~/.ssh/vps_key \
+            /tmp/ci_k8s.tar.gz \
+            ${{ secrets.SERVER_USER }}@${{ secrets.SERVER_HOST }}:/tmp/ci_k8s.tar.gz
+
+      - name: Deploy to Kubernetes on VPS
+        run: |
+          ssh -i ~/.ssh/vps_key \
+            ${{ secrets.SERVER_USER }}@${{ secrets.SERVER_HOST }} << DEPLOY
+              set -e
+
+              APP_DIR="\$HOME/ci_docker_project"
+              mkdir -p "\$APP_DIR"
+              tar -xzf /tmp/ci_k8s.tar.gz -C "\$APP_DIR"
+
+              cd "\$APP_DIR"
+
+              kubectl apply -f k8s/namespace.yaml
+              kubectl apply -f k8s/deployment.yaml
+              kubectl apply -f k8s/service.yaml
+
+              kubectl -n ci-lab set image deployment/ci-docker-web web=${{ env.IMAGE_NAME }}:${{ github.sha }}
+              kubectl -n ci-lab rollout status deployment/ci-docker-web --timeout=180s
+
+              kubectl -n ci-lab get pods
+              kubectl -n ci-lab get svc
+          DEPLOY
+
+      - name: Check Kubernetes application
+        run: |
+          curl -f http://${{ secrets.SERVER_HOST }}:30080
